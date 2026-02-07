@@ -15,6 +15,14 @@ pub struct InstructionInterpretation {
     pub globs: Vec<String>,
     pub pattern_hint: Option<String>,
     pub replacement_hint: Option<String>,
+    pub decision_mode: DecisionMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DecisionMode {
+    LiteralReplaceAll,
+    #[default]
+    ModelDecide,
 }
 
 #[derive(Debug, Clone)]
@@ -37,12 +45,14 @@ pub fn interpret_instruction_trace(
     instruction: &str,
 ) -> Result<InterpretationTrace> {
     let system_prompt = "You interpret code-search instructions. Return only JSON, no markdown.\
-Schema: {\"search_only\":boolean,\"exts\":string[],\"globs\":string[],\"pattern_hint\":string|null,\"replacement_hint\":string|null}.\
+Schema: {\"search_only\":boolean,\"exts\":string[],\"globs\":string[],\"pattern_hint\":string|null,\"replacement_hint\":string|null,\"decision_mode\":\"literal_replace_all\"|\"model_decide\"}.\
 Rules:\
 - Extract file scope from phrases like \"rust files\" -> exts [\"rs\"].\
 - Treat \"regular text files\"/\"plain text\" as broad text set, typically exts [\"txt\",\"md\",\"rst\",\"log\",\"toml\",\"yaml\",\"yml\",\"ini\",\"cfg\",\"json\"].\
 - If instruction says not to replace or highlight only, set search_only=true.\
 - If replacement is not explicit, replacement_hint=null.\
+- If instruction is a plain text replacement like \"contains X and replace with Y\" without semantic constraints, set decision_mode=\"literal_replace_all\".\
+- Otherwise set decision_mode=\"model_decide\".\
 - Keep arrays concise and safe.";
 
     let body = json!({
@@ -103,6 +113,8 @@ pub fn decide_batch_trace(
     let system_prompt = "You are a code refactoring assistant. Return only JSON. Do not include markdown.\
 Use schema: {\"decisions\":[{\"match_id\":number,\"action\":\"replace\"|\"skip\",\"replacement\":string|null,\"reason\":string,\"confidence\":number}]}.\
 Rules: decide per candidate. Keep code syntactically valid. If uncertain, action=skip with reason.\
+For action=replace, replacement must be the exact new text for matched_text only (not the full line, not context, no extra lines).\
+Return exactly one decision per provided match_id.\
 If instruction says highlight/search only or says not to replace, return action=skip for all candidates.";
 
     let candidates_payload = candidates
@@ -203,6 +215,7 @@ pub(crate) struct InterpretationRaw {
     globs: Option<Vec<String>>,
     pattern_hint: Option<String>,
     replacement_hint: Option<String>,
+    decision_mode: Option<String>,
 }
 
 fn normalize_interpretation(raw: InterpretationRaw) -> InstructionInterpretation {
@@ -212,6 +225,14 @@ fn normalize_interpretation(raw: InterpretationRaw) -> InstructionInterpretation
         globs: normalize_globs(raw.globs.unwrap_or_default()),
         pattern_hint: normalize_optional_text(raw.pattern_hint),
         replacement_hint: normalize_optional_text(raw.replacement_hint),
+        decision_mode: normalize_decision_mode(raw.decision_mode.as_deref()),
+    }
+}
+
+fn normalize_decision_mode(value: Option<&str>) -> DecisionMode {
+    match value.unwrap_or_default() {
+        "literal_replace_all" => DecisionMode::LiteralReplaceAll,
+        _ => DecisionMode::ModelDecide,
     }
 }
 

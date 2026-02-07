@@ -3,7 +3,7 @@ use crate::instruction;
 use crate::ollama;
 use crate::planner;
 use crate::search;
-use crate::types::{LlmDecision, PlanFile, PlanInputs, SearchCandidate};
+use crate::types::{DecisionAction, LlmDecision, PlanFile, PlanInputs, SearchCandidate};
 use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -298,7 +298,6 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Resul
     let parsed = instruction::parse_instruction(&inputs.instruction);
     let mut search_template = parsed.search_template;
     let mut search_regex = parsed.search_regex;
-    let mut replacement_hint = parsed.replacement_hint;
     let mut resolved_exts = inputs.exts.clone();
     let mut resolved_globs = inputs.globs.clone();
     let mut search_only = inputs.search_only;
@@ -327,6 +326,7 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Resul
         }
     };
     let interpreted_data = trace.normalized;
+    let decision_mode = interpreted_data.decision_mode;
 
     debug_block(debug, "llm.interpret.request", &trace.request_json);
     debug_block(debug, "llm.interpret.response", &trace.response_json);
@@ -337,14 +337,13 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Resul
     if resolved_globs.is_empty() && !interpreted_data.globs.is_empty() {
         resolved_globs = interpreted_data.globs;
     }
-    if let Some(model_replacement_hint) = interpreted_data.replacement_hint {
-        replacement_hint = Some(model_replacement_hint);
-    }
+    let replacement_hint = interpreted_data.replacement_hint;
     if let Some(pattern_hint) = interpreted_data.pattern_hint {
         search_template = pattern_hint;
         search_regex = instruction::template_to_search_regex(&search_template);
     }
-    search_only |= interpreted_data.search_only;
+    let model_search_only = replacement_hint.is_none();
+    search_only |= model_search_only;
 
     if show_progress {
         println!(
@@ -354,6 +353,30 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Resul
                 format_scope(&resolved_exts, &resolved_globs)
             ))
         );
+        if search_only {
+            println!(
+                "{}",
+                ui::step("Operation mode: search-only (replacement_hint=null)")
+            );
+        } else {
+            println!(
+                "{}",
+                ui::step("Operation mode: replace (replacement_hint resolved)")
+            );
+            let mode_label = match decision_mode {
+                ollama::DecisionMode::LiteralReplaceAll => "Decision mode: literal_replace_all",
+                ollama::DecisionMode::ModelDecide => "Decision mode: model_decide",
+            };
+            println!("{}", ui::step(mode_label));
+        }
+        if interpreted_data.search_only != model_search_only {
+            println!(
+                "{}",
+                ui::warn(
+                    "Model search_only conflicted with replacement_hint; using replacement_hint"
+                )
+            );
+        }
         println!(
             "{}",
             ui::step("Multi-step mode: LLM interpretation applied")
@@ -396,17 +419,35 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Resul
         }
         Vec::new()
     } else {
-        if show_progress && !candidates.is_empty() {
-            println!("{}", ui::step("Requesting model decisions from Ollama"));
+        match decision_mode {
+            ollama::DecisionMode::LiteralReplaceAll => {
+                let replacement = replacement_hint.as_deref().ok_or_else(|| {
+                    anyhow!("decision_mode literal_replace_all requires replacement_hint")
+                })?;
+                if show_progress && !candidates.is_empty() {
+                    println!(
+                        "{}",
+                        ui::step(
+                            "Decision mode literal_replace_all: skipping model edit decisions"
+                        )
+                    );
+                }
+                literal_replace_decisions(&candidates, replacement)
+            }
+            ollama::DecisionMode::ModelDecide => {
+                if show_progress && !candidates.is_empty() {
+                    println!("{}", ui::step("Requesting model decisions from Ollama"));
+                }
+                run_model_decisions(
+                    &inputs.model,
+                    &inputs.instruction,
+                    replacement_hint.as_deref(),
+                    &candidates,
+                    show_progress,
+                    debug,
+                )?
+            }
         }
-        run_model_decisions(
-            &inputs.model,
-            &inputs.instruction,
-            replacement_hint.as_deref(),
-            &candidates,
-            show_progress,
-            debug,
-        )?
     };
 
     let built = planner::build_plan(decisions, &candidates, inputs.min_confidence);
@@ -506,6 +547,22 @@ fn run_model_decisions(
     );
 
     Ok(all)
+}
+
+fn literal_replace_decisions(
+    candidates: &[SearchCandidate],
+    replacement: &str,
+) -> Vec<LlmDecision> {
+    candidates
+        .iter()
+        .map(|candidate| LlmDecision {
+            match_id: candidate.id,
+            action: DecisionAction::Replace,
+            replacement: Some(replacement.to_string()),
+            reason: "literal_replace_all mode".to_string(),
+            confidence: 1.0,
+        })
+        .collect()
 }
 
 fn load_plan(path: &Path) -> Result<PlanFile> {
@@ -872,7 +929,8 @@ fn debug_block(enabled: bool, label: &str, payload: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_scope, resolve_match_range};
+    use super::{format_scope, literal_replace_decisions, resolve_match_range};
+    use crate::types::{DecisionAction, SearchCandidate};
 
     #[test]
     fn resolve_match_range_uses_byte_range_when_valid() {
@@ -892,6 +950,45 @@ mod tests {
         assert_eq!(
             format_scope(&["rs".to_string()], &["src/**".to_string()]),
             "ext=rs; glob=src/**"
+        );
+    }
+
+    #[test]
+    fn literal_replace_decisions_replaces_all_candidates() {
+        let candidates = vec![
+            SearchCandidate {
+                id: 1,
+                file_path: "a.rs".to_string(),
+                line_number: 1,
+                start_byte: 0,
+                end_byte: 3,
+                matched_text: "foo".to_string(),
+                line_text: "foo();".to_string(),
+                context_snippet: String::new(),
+            },
+            SearchCandidate {
+                id: 2,
+                file_path: "b.rs".to_string(),
+                line_number: 2,
+                start_byte: 4,
+                end_byte: 7,
+                matched_text: "foo".to_string(),
+                line_text: "bar foo();".to_string(),
+                context_snippet: String::new(),
+            },
+        ];
+
+        let decisions = literal_replace_decisions(&candidates, "bar");
+        assert_eq!(decisions.len(), 2);
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.action == DecisionAction::Replace)
+        );
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.replacement.as_deref() == Some("bar"))
         );
     }
 }
