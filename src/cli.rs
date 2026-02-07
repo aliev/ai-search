@@ -26,6 +26,17 @@ pub fn run() -> Result<()> {
             save_plan(&plan_path, &plan)?;
             render_plan_result(&plan, &plan_path, cmd.json)?;
         }
+        Commands::Run(cmd) => {
+            let inputs = cmd.build_inputs()?;
+            let plan = generate_plan(&inputs)?;
+            let plan_path = cmd
+                .out_plan
+                .clone()
+                .unwrap_or_else(default_plan_output_path);
+            save_plan(&plan_path, &plan)?;
+            render_plan_result(&plan, &plan_path, false)?;
+            preview_and_apply_plan(&plan, cmd.yes, cmd.non_interactive, false)?;
+        }
         Commands::Preview(cmd) => {
             let plan = load_plan(&cmd.plan_file)?;
             let root = PathBuf::from(&plan.path);
@@ -53,53 +64,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Apply(cmd) => {
             let plan = load_plan(&cmd.plan_file)?;
-            let root = PathBuf::from(&plan.path);
-            let materialized = planner::materialize_file_changes(&plan, |file| {
-                fs::read_to_string(resolve_plan_file_path(&root, file))
-            });
-
-            if materialized.changed_files.is_empty() {
-                println!("No applicable changes found.");
-                return Ok(());
-            }
-
-            let use_git = diff::is_git_repo(&root);
-            let rendered = diff::render_diff(&materialized.changed_files, use_git)?;
-            println!("{}", rendered);
-
-            if cmd.non_interactive && !cmd.yes {
-                bail!("--non-interactive requires --yes for apply");
-            }
-
-            if !cmd.yes && !confirm_apply()? {
-                println!("Apply cancelled.");
-                return Ok(());
-            }
-
-            for file in &materialized.changed_files {
-                let abs = resolve_plan_file_path(&root, &file.file_path);
-                atomic_write(&abs, &file.updated)
-                    .with_context(|| format!("failed to write {}", abs.display()))?;
-            }
-
-            if cmd.json {
-                let payload = serde_json::json!({
-                    "applied_files": materialized.changed_files.len(),
-                    "skipped": materialized.skipped,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!(
-                    "Applied changes to {} files.",
-                    materialized.changed_files.len()
-                );
-                if !materialized.skipped.is_empty() {
-                    println!(
-                        "Skipped {} items during materialization.",
-                        materialized.skipped.len()
-                    );
-                }
-            }
+            preview_and_apply_plan(&plan, cmd.yes, cmd.non_interactive, cmd.json)?;
         }
     }
 
@@ -116,6 +81,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     Plan(PlanCommand),
+    Run(RunCommand),
     Preview(PreviewCommand),
     Apply(ApplyCommand),
 }
@@ -154,6 +120,65 @@ struct PlanCommand {
 }
 
 impl PlanCommand {
+    fn build_inputs(&self) -> Result<PlanInputs> {
+        if self.max_matches_per_file == 0 {
+            bail!("--max-matches-per-file must be > 0");
+        }
+
+        if !(0.0..=1.0).contains(&self.min_confidence) {
+            bail!("--min-confidence must be between 0 and 1");
+        }
+
+        Ok(PlanInputs {
+            instruction: self.instruction.clone(),
+            model: self.model.clone(),
+            path: self.path.clone(),
+            globs: self.glob.clone(),
+            exts: self.ext.clone(),
+            max_matches_per_file: self.max_matches_per_file,
+            context_lines: self.context_lines,
+            min_confidence: self.min_confidence,
+        })
+    }
+}
+
+#[derive(Debug, Args)]
+struct RunCommand {
+    /// Natural language instruction with quoted search/replacement hints.
+    instruction: String,
+
+    #[arg(long, default_value = ".")]
+    path: String,
+
+    #[arg(long)]
+    glob: Vec<String>,
+
+    #[arg(long)]
+    ext: Vec<String>,
+
+    #[arg(long, env = "AI_SEARCH_MODEL", default_value = "llama3.1:8b")]
+    model: String,
+
+    #[arg(long, default_value_t = 50)]
+    max_matches_per_file: usize,
+
+    #[arg(long, default_value_t = 2)]
+    context_lines: usize,
+
+    #[arg(long, default_value_t = 0.6)]
+    min_confidence: f32,
+
+    #[arg(long)]
+    out_plan: Option<PathBuf>,
+
+    #[arg(long)]
+    yes: bool,
+
+    #[arg(long)]
+    non_interactive: bool,
+}
+
+impl RunCommand {
     fn build_inputs(&self) -> Result<PlanInputs> {
         if self.max_matches_per_file == 0 {
             bail!("--max-matches-per-file must be > 0");
@@ -348,6 +373,63 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
         .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
     fs::rename(&tmp_path, path)
         .with_context(|| format!("failed to atomically move {}", tmp_path.display()))?;
+    Ok(())
+}
+
+fn preview_and_apply_plan(
+    plan: &PlanFile,
+    yes: bool,
+    non_interactive: bool,
+    json_output: bool,
+) -> Result<()> {
+    let root = PathBuf::from(&plan.path);
+    let materialized = planner::materialize_file_changes(plan, |file| {
+        fs::read_to_string(resolve_plan_file_path(&root, file))
+    });
+
+    if materialized.changed_files.is_empty() {
+        println!("No applicable changes found.");
+        return Ok(());
+    }
+
+    let use_git = diff::is_git_repo(&root);
+    let rendered = diff::render_diff(&materialized.changed_files, use_git)?;
+    println!("{}", rendered);
+
+    if non_interactive && !yes {
+        bail!("--non-interactive requires --yes for apply");
+    }
+
+    if !yes && !confirm_apply()? {
+        println!("Apply cancelled.");
+        return Ok(());
+    }
+
+    for file in &materialized.changed_files {
+        let abs = resolve_plan_file_path(&root, &file.file_path);
+        atomic_write(&abs, &file.updated)
+            .with_context(|| format!("failed to write {}", abs.display()))?;
+    }
+
+    if json_output {
+        let payload = serde_json::json!({
+            "applied_files": materialized.changed_files.len(),
+            "skipped": materialized.skipped,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Applied changes to {} files.",
+            materialized.changed_files.len()
+        );
+        if !materialized.skipped.is_empty() {
+            println!(
+                "Skipped {} items during materialization.",
+                materialized.skipped.len()
+            );
+        }
+    }
+
     Ok(())
 }
 
