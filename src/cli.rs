@@ -45,6 +45,29 @@ pub fn run() -> Result<()> {
             let materialized = planner::materialize_file_changes(&plan, |file| {
                 fs::read_to_string(resolve_plan_file_path(&root, file))
             });
+            if materialized.changed_files.is_empty() {
+                if cmd.json {
+                    let payload = serde_json::json!({
+                        "plan_file": cmd.plan_file,
+                        "mode": if plan.candidates.is_empty() { "no_matches" } else { "matches_only" },
+                        "matches_total": plan.candidates.len(),
+                        "files_with_matches": files_with_candidates(&plan),
+                        "matches": candidate_json_entries(&plan),
+                        "skipped": materialized.skipped,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else if plan.candidates.is_empty() {
+                    println!("{}", ui::warn("No matches found."));
+                } else {
+                    print_candidate_hits(&plan);
+                    println!(
+                        "{}",
+                        ui::warn("No applicable changes found. Showing matched locations only.")
+                    );
+                }
+                return Ok(());
+            }
+
             let use_git = diff::is_git_repo(&root);
             let rendered = diff::render_diff(&materialized.changed_files, use_git)?;
 
@@ -446,7 +469,24 @@ fn preview_and_apply_plan(
     });
 
     if materialized.changed_files.is_empty() {
-        println!("{}", ui::warn("No applicable changes found."));
+        if json_output {
+            let payload = serde_json::json!({
+                "mode": if plan.candidates.is_empty() { "no_matches" } else { "matches_only" },
+                "matches_total": plan.candidates.len(),
+                "files_with_matches": files_with_candidates(plan),
+                "matches": candidate_json_entries(plan),
+                "skipped": materialized.skipped,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else if plan.candidates.is_empty() {
+            println!("{}", ui::warn("No matches found."));
+        } else {
+            print_candidate_hits(plan);
+            println!(
+                "{}",
+                ui::warn("No applicable changes found. Showing matched locations only.")
+            );
+        }
         return Ok(());
     }
 
@@ -502,6 +542,77 @@ fn preview_and_apply_plan(
     }
 
     Ok(())
+}
+
+fn print_candidate_hits(plan: &PlanFile) {
+    const MAX_PREVIEW_MATCHES: usize = 30;
+
+    println!("{}", ui::section("Matched Locations"));
+    println!(
+        "{}",
+        ui::subtle(&format!(
+            "Matches: {} across {} files",
+            plan.candidates.len(),
+            files_with_candidates(plan)
+        ))
+    );
+
+    let mut by_file: BTreeMap<&str, Vec<&SearchCandidate>> = BTreeMap::new();
+    for candidate in &plan.candidates {
+        by_file
+            .entry(candidate.file_path.as_str())
+            .or_default()
+            .push(candidate);
+    }
+
+    let mut shown = 0usize;
+    for (file, hits) in by_file {
+        println!("{}", ui::step(&format!("{file} ({})", hits.len())));
+        for hit in hits {
+            if shown >= MAX_PREVIEW_MATCHES {
+                break;
+            }
+            let line = hit.line_text.trim_end().replace('\t', "    ");
+            println!("  L{}: {}", hit.line_number, line);
+            shown += 1;
+        }
+        if shown >= MAX_PREVIEW_MATCHES {
+            break;
+        }
+    }
+
+    if plan.candidates.len() > shown {
+        println!(
+            "{}",
+            ui::subtle(&format!(
+                "... and {} more matches",
+                plan.candidates.len() - shown
+            ))
+        );
+    }
+}
+
+fn files_with_candidates(plan: &PlanFile) -> usize {
+    let mut files = BTreeMap::<&str, usize>::new();
+    for candidate in &plan.candidates {
+        *files.entry(candidate.file_path.as_str()).or_insert(0) += 1;
+    }
+    files.len()
+}
+
+fn candidate_json_entries(plan: &PlanFile) -> Vec<serde_json::Value> {
+    plan.candidates
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "file": c.file_path,
+                "line": c.line_number,
+                "match": c.matched_text,
+                "line_text": c.line_text.trim_end(),
+            })
+        })
+        .collect()
 }
 
 fn render_plan_result(plan: &PlanFile, plan_path: &Path, json_output: bool) -> Result<()> {
