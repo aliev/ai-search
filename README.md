@@ -100,6 +100,13 @@ ai-search preview --plan-file target/ai-search/plan-YYYYMMDD-HHMMSS.json
 ai-search apply --plan-file target/ai-search/plan-YYYYMMDD-HHMMSS.json
 ```
 
+## Demo video
+
+<video src="assets/demo/ai-search-demo-2026-02-07.mov" controls playsinline width="100%"></video>
+
+If your Markdown viewer does not render embedded video, use the direct file link:
+[assets/demo/ai-search-demo-2026-02-07.mov](assets/demo/ai-search-demo-2026-02-07.mov)
+
 ## Debug mode
 
 Use `--debug` to inspect model interactions:
@@ -136,4 +143,3 @@ This is the fastest way to diagnose model misunderstandings.
 ```bash
 cargo test
 ```
-
