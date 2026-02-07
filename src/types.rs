@@ -63,6 +63,8 @@ pub struct PlanFile {
     pub created_at: String,
     pub instruction: String,
     pub model: String,
+    #[serde(default)]
+    pub search_only: bool,
     pub search_template: String,
     pub search_pattern: String,
     pub replacement_hint: Option<String>,
@@ -81,6 +83,7 @@ pub struct PlanFile {
 pub struct PlanInputs {
     pub instruction: String,
     pub model: String,
+    pub search_only: bool,
     pub path: String,
     pub globs: Vec<String>,
     pub exts: Vec<String>,

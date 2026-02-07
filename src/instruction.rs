@@ -15,7 +15,7 @@ pub fn parse_instruction(instruction: &str) -> ParsedInstruction {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| instruction.trim().to_string());
     let replacement_hint = extract_replacement_hint(instruction, &quoted);
-    let search_regex = template_to_rg_regex(&search_template);
+    let search_regex = template_to_search_regex(&search_template);
 
     ParsedInstruction {
         search_template,
@@ -44,7 +44,7 @@ fn extract_replacement_hint(instruction: &str, quoted: &[String]) -> Option<Stri
     quoted.get(1).cloned()
 }
 
-fn template_to_rg_regex(template: &str) -> String {
+pub fn template_to_search_regex(template: &str) -> String {
     let escaped = regex::escape(template);
     escaped.replace(r"\.\.\.", ".*?")
 }

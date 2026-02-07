@@ -106,6 +106,14 @@ pub fn subtle(text: &str) -> String {
     }
 }
 
+pub fn highlight_match(text: &str) -> String {
+    if color_enabled() {
+        format!("{}", text.bold().bright_yellow())
+    } else {
+        format!("[[{text}]]")
+    }
+}
+
 pub fn colorize_diff(diff: &str) -> String {
     if !color_enabled() {
         return diff.to_string();

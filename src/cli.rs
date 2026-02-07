@@ -20,7 +20,7 @@ pub fn run() -> Result<()> {
     match cli.command {
         Commands::Plan(cmd) => {
             let inputs = cmd.build_inputs()?;
-            let plan = generate_plan(&inputs, !cmd.json)?;
+            let plan = generate_plan(&inputs, !cmd.json, cli.debug)?;
             let plan_path = cmd
                 .out_plan
                 .clone()
@@ -30,7 +30,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Run(cmd) => {
             let inputs = cmd.build_inputs()?;
-            let plan = generate_plan(&inputs, true)?;
+            let plan = generate_plan(&inputs, true, cli.debug)?;
             let plan_path = cmd
                 .out_plan
                 .clone()
@@ -41,6 +41,28 @@ pub fn run() -> Result<()> {
         }
         Commands::Preview(cmd) => {
             let plan = load_plan(&cmd.plan_file)?;
+            if plan.search_only {
+                if cmd.json {
+                    let payload = serde_json::json!({
+                        "plan_file": cmd.plan_file,
+                        "mode": if plan.candidates.is_empty() { "no_matches" } else { "matches_only" },
+                        "search_only": true,
+                        "matches_total": plan.candidates.len(),
+                        "files_with_matches": files_with_candidates(&plan),
+                        "matches": candidate_json_entries(&plan),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else if plan.candidates.is_empty() {
+                    println!("{}", ui::warn("No matches found."));
+                } else {
+                    print_candidate_hits(&plan);
+                    println!(
+                        "{}",
+                        ui::step("Search-only mode: no replacement diff generated.")
+                    );
+                }
+                return Ok(());
+            }
             let root = PathBuf::from(&plan.path);
             let materialized = planner::materialize_file_changes(&plan, |file| {
                 fs::read_to_string(resolve_plan_file_path(&root, file))
@@ -50,6 +72,7 @@ pub fn run() -> Result<()> {
                     let payload = serde_json::json!({
                         "plan_file": cmd.plan_file,
                         "mode": if plan.candidates.is_empty() { "no_matches" } else { "matches_only" },
+                        "search_only": plan.search_only,
                         "matches_total": plan.candidates.len(),
                         "files_with_matches": files_with_candidates(&plan),
                         "matches": candidate_json_entries(&plan),
@@ -101,6 +124,13 @@ struct Cli {
     #[arg(long, global = true)]
     no_color: bool,
 
+    #[arg(
+        long,
+        global = true,
+        help = "Print raw model request/response diagnostics"
+    )]
+    debug: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -144,6 +174,9 @@ struct PlanCommand {
 
     #[arg(long)]
     json: bool,
+
+    #[arg(long, help = "Search only; do not request or apply replacements")]
+    search_only: bool,
 }
 
 impl PlanCommand {
@@ -159,6 +192,7 @@ impl PlanCommand {
         Ok(PlanInputs {
             instruction: self.instruction.clone(),
             model: self.model.clone(),
+            search_only: self.search_only,
             path: self.path.clone(),
             globs: self.glob.clone(),
             exts: self.ext.clone(),
@@ -203,6 +237,9 @@ struct RunCommand {
 
     #[arg(long)]
     non_interactive: bool,
+
+    #[arg(long, help = "Search only; do not request or apply replacements")]
+    search_only: bool,
 }
 
 impl RunCommand {
@@ -218,6 +255,7 @@ impl RunCommand {
         Ok(PlanInputs {
             instruction: self.instruction.clone(),
             model: self.model.clone(),
+            search_only: self.search_only,
             path: self.path.clone(),
             globs: self.glob.clone(),
             exts: self.ext.clone(),
@@ -252,15 +290,74 @@ struct ApplyCommand {
     json: bool,
 }
 
-fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
+fn generate_plan(inputs: &PlanInputs, show_progress: bool, debug: bool) -> Result<PlanFile> {
     let root = Path::new(&inputs.path);
     let root_for_plan = root
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&inputs.path));
     let parsed = instruction::parse_instruction(&inputs.instruction);
+    let mut search_template = parsed.search_template;
+    let mut search_regex = parsed.search_regex;
+    let mut replacement_hint = parsed.replacement_hint;
+    let mut resolved_exts = inputs.exts.clone();
+    let mut resolved_globs = inputs.globs.clone();
+    let mut search_only = inputs.search_only;
 
     if show_progress {
         println!("{}", ui::section("Planning"));
+        println!("{}", ui::step("Interpreting instruction"));
+    }
+
+    let interpret_spinner = if show_progress {
+        ui::start_spinner("ollama: interpreting instruction")
+    } else {
+        None
+    };
+    let trace = match ollama::build_client().and_then(|client| {
+        ollama::interpret_instruction_trace(&client, &inputs.model, &inputs.instruction)
+    }) {
+        Ok(trace) => {
+            ui::finish_progress(interpret_spinner, "ollama: instruction interpreted");
+            trace
+        }
+        Err(err) => {
+            ui::finish_progress(interpret_spinner, "ollama: interpretation failed");
+            debug_block(debug, "llm.interpret.error", &err.to_string());
+            return Err(err).with_context(|| "failed to interpret instruction via model");
+        }
+    };
+    let interpreted_data = trace.normalized;
+
+    debug_block(debug, "llm.interpret.request", &trace.request_json);
+    debug_block(debug, "llm.interpret.response", &trace.response_json);
+
+    if resolved_exts.is_empty() && !interpreted_data.exts.is_empty() {
+        resolved_exts = interpreted_data.exts;
+    }
+    if resolved_globs.is_empty() && !interpreted_data.globs.is_empty() {
+        resolved_globs = interpreted_data.globs;
+    }
+    if let Some(model_replacement_hint) = interpreted_data.replacement_hint {
+        replacement_hint = Some(model_replacement_hint);
+    }
+    if let Some(pattern_hint) = interpreted_data.pattern_hint {
+        search_template = pattern_hint;
+        search_regex = instruction::template_to_search_regex(&search_template);
+    }
+    search_only |= interpreted_data.search_only;
+
+    if show_progress {
+        println!(
+            "{}",
+            ui::step(&format!(
+                "Resolved scope: {}",
+                format_scope(&resolved_exts, &resolved_globs)
+            ))
+        );
+        println!(
+            "{}",
+            ui::step("Multi-step mode: LLM interpretation applied")
+        );
         println!("{}", ui::step("Scanning files with ripgrep"));
     }
 
@@ -272,9 +369,9 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
 
     let candidates = search::run_rg_search(
         root,
-        &parsed.search_regex,
-        &inputs.globs,
-        &inputs.exts,
+        &search_regex,
+        &resolved_globs,
+        &resolved_exts,
         inputs.context_lines,
         inputs.max_matches_per_file,
     )?;
@@ -290,16 +387,27 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
         );
     }
 
-    if show_progress && !candidates.is_empty() {
-        println!("{}", ui::step("Requesting model decisions from Ollama"));
-    }
-    let decisions = run_model_decisions(
-        &inputs.model,
-        &inputs.instruction,
-        parsed.replacement_hint.as_deref(),
-        &candidates,
-        show_progress,
-    )?;
+    let decisions = if search_only {
+        if show_progress {
+            println!(
+                "{}",
+                ui::step("Search-only mode enabled: skipping replacement planning")
+            );
+        }
+        Vec::new()
+    } else {
+        if show_progress && !candidates.is_empty() {
+            println!("{}", ui::step("Requesting model decisions from Ollama"));
+        }
+        run_model_decisions(
+            &inputs.model,
+            &inputs.instruction,
+            replacement_hint.as_deref(),
+            &candidates,
+            show_progress,
+            debug,
+        )?
+    };
 
     let built = planner::build_plan(decisions, &candidates, inputs.min_confidence);
 
@@ -318,12 +426,13 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
         created_at: Utc::now().to_rfc3339(),
         instruction: inputs.instruction.clone(),
         model: inputs.model.clone(),
-        search_template: parsed.search_template,
-        search_pattern: parsed.search_regex,
-        replacement_hint: parsed.replacement_hint,
+        search_only,
+        search_template,
+        search_pattern: search_regex,
+        replacement_hint,
         path: root_for_plan.to_string_lossy().to_string(),
-        globs: inputs.globs.clone(),
-        exts: inputs.exts.clone(),
+        globs: resolved_globs,
+        exts: resolved_exts,
         context_lines: inputs.context_lines,
         candidates,
         decisions: built.decisions,
@@ -339,6 +448,7 @@ fn run_model_decisions(
     replacement_hint: Option<&str>,
     candidates: &[SearchCandidate],
     show_progress: bool,
+    debug: bool,
 ) -> Result<Vec<LlmDecision>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -366,7 +476,7 @@ fn run_model_decisions(
             &pb,
             format!("ollama: {} ({}/{})", file_path, idx + 1, total_files),
         );
-        let mut batch_decisions = ollama::decide_batch(
+        let trace = ollama::decide_batch_trace(
             &client,
             model,
             instruction,
@@ -374,12 +484,18 @@ fn run_model_decisions(
             &file_path,
             &chunk,
         )
-        .with_context(|| {
-            format!(
-                "failed to get decisions from model for file {}. Ensure Ollama daemon is running (e.g. `ollama serve`).",
-                file_path
-            )
-        })?;
+        .with_context(|| format!("failed to get decisions from model for file {file_path}"))?;
+        debug_block(
+            debug,
+            &format!("llm.decide.request.{file_path}"),
+            &trace.request_json,
+        );
+        debug_block(
+            debug,
+            &format!("llm.decide.response.{file_path}"),
+            &trace.response_json,
+        );
+        let mut batch_decisions = trace.decisions;
         all.append(&mut batch_decisions);
         ui::inc_progress(&pb, 1);
     }
@@ -463,6 +579,26 @@ fn preview_and_apply_plan(
     non_interactive: bool,
     json_output: bool,
 ) -> Result<()> {
+    if plan.search_only {
+        if json_output {
+            let payload = serde_json::json!({
+                "mode": if plan.candidates.is_empty() { "no_matches" } else { "matches_only" },
+                "search_only": true,
+                "matches_total": plan.candidates.len(),
+                "files_with_matches": files_with_candidates(plan),
+                "matches": candidate_json_entries(plan),
+                "applied_files": 0,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else if plan.candidates.is_empty() {
+            println!("{}", ui::warn("No matches found."));
+        } else {
+            print_candidate_hits(plan);
+            println!("{}", ui::step("Search-only mode: apply is skipped."));
+        }
+        return Ok(());
+    }
+
     let root = PathBuf::from(&plan.path);
     let materialized = planner::materialize_file_changes(plan, |file| {
         fs::read_to_string(resolve_plan_file_path(&root, file))
@@ -572,7 +708,7 @@ fn print_candidate_hits(plan: &PlanFile) {
             if shown >= MAX_PREVIEW_MATCHES {
                 break;
             }
-            let line = hit.line_text.trim_end().replace('\t', "    ");
+            let line = render_line_with_match_highlight(hit);
             println!("  L{}: {}", hit.line_number, line);
             shown += 1;
         }
@@ -615,10 +751,48 @@ fn candidate_json_entries(plan: &PlanFile) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn render_line_with_match_highlight(hit: &SearchCandidate) -> String {
+    let line = hit.line_text.trim_end_matches(&['\n', '\r'][..]);
+
+    if let Some((start, end)) =
+        resolve_match_range(line, hit.start_byte, hit.end_byte, &hit.matched_text)
+    {
+        let prefix = &line[..start];
+        let matched = &line[start..end];
+        let suffix = &line[end..];
+        return format!("{prefix}{}{suffix}", ui::highlight_match(matched));
+    }
+
+    line.to_string()
+}
+
+fn resolve_match_range(
+    line: &str,
+    start: usize,
+    end: usize,
+    matched_text: &str,
+) -> Option<(usize, usize)> {
+    if start <= end
+        && end <= line.len()
+        && line.is_char_boundary(start)
+        && line.is_char_boundary(end)
+    {
+        return Some((start, end));
+    }
+
+    if matched_text.is_empty() {
+        return None;
+    }
+
+    line.find(matched_text)
+        .map(|s| (s, s.saturating_add(matched_text.len())))
+}
+
 fn render_plan_result(plan: &PlanFile, plan_path: &Path, json_output: bool) -> Result<()> {
     if json_output {
         let payload = serde_json::json!({
             "plan_file": plan_path,
+            "search_only": plan.search_only,
             "stats": plan.stats,
             "skipped": plan.skipped,
         });
@@ -630,6 +804,12 @@ fn render_plan_result(plan: &PlanFile, plan_path: &Path, json_output: bool) -> R
     println!("Plan file: {}", plan_path.display());
     println!("Instruction: {}", plan.instruction);
     println!("Model: {}", plan.model);
+    if plan.search_only {
+        println!(
+            "{}",
+            ui::step("Search-only mode: replacements are disabled")
+        );
+    }
     println!(
         "{}",
         ui::subtle(&format!(
@@ -666,4 +846,52 @@ fn print_materialized_summary(skipped: usize) {
         "{}",
         ui::subtle(&format!("Skipped during materialization: {skipped}"))
     );
+}
+
+fn format_scope(exts: &[String], globs: &[String]) -> String {
+    let ext_part = if exts.is_empty() {
+        "ext=*".to_string()
+    } else {
+        format!("ext={}", exts.join(","))
+    };
+    let glob_part = if globs.is_empty() {
+        "glob=*".to_string()
+    } else {
+        format!("glob={}", globs.join(","))
+    };
+    format!("{ext_part}; {glob_part}")
+}
+
+fn debug_block(enabled: bool, label: &str, payload: &str) {
+    if !enabled {
+        return;
+    }
+    println!("{}", ui::section(&format!("DEBUG {label}")));
+    println!("{payload}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_scope, resolve_match_range};
+
+    #[test]
+    fn resolve_match_range_uses_byte_range_when_valid() {
+        let line = "let x = foo(bar);";
+        assert_eq!(resolve_match_range(line, 8, 11, "foo"), Some((8, 11)));
+    }
+
+    #[test]
+    fn resolve_match_range_falls_back_to_text_lookup() {
+        let line = "let x = foo(bar);";
+        assert_eq!(resolve_match_range(line, 999, 1000, "foo"), Some((8, 11)));
+    }
+
+    #[test]
+    fn format_scope_renders_defaults() {
+        assert_eq!(format_scope(&[], &[]), "ext=*; glob=*");
+        assert_eq!(
+            format_scope(&["rs".to_string()], &["src/**".to_string()]),
+            "ext=rs; glob=src/**"
+        );
+    }
 }
