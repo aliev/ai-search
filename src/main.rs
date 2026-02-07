@@ -5,6 +5,7 @@ mod ollama;
 mod planner;
 mod search;
 mod types;
+mod ui;
 
 use std::process::ExitCode;
 

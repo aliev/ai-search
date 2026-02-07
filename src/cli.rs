@@ -4,6 +4,7 @@ use crate::ollama;
 use crate::planner;
 use crate::search;
 use crate::types::{LlmDecision, PlanFile, PlanInputs, SearchCandidate};
+use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
@@ -14,11 +15,12 @@ use std::path::{Path, PathBuf};
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    ui::set_color_enabled(!cli.no_color && std::env::var_os("NO_COLOR").is_none());
 
     match cli.command {
         Commands::Plan(cmd) => {
             let inputs = cmd.build_inputs()?;
-            let plan = generate_plan(&inputs)?;
+            let plan = generate_plan(&inputs, !cmd.json)?;
             let plan_path = cmd
                 .out_plan
                 .clone()
@@ -28,7 +30,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Run(cmd) => {
             let inputs = cmd.build_inputs()?;
-            let plan = generate_plan(&inputs)?;
+            let plan = generate_plan(&inputs, true)?;
             let plan_path = cmd
                 .out_plan
                 .clone()
@@ -51,15 +53,14 @@ pub fn run() -> Result<()> {
                     "plan_file": cmd.plan_file,
                     "files_changed": materialized.changed_files.len(),
                     "skipped": materialized.skipped,
-                    "diff": rendered,
+                    "diff": rendered.plain,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
-                println!("{}", rendered);
-                print_materialized_summary(
-                    materialized.changed_files.len(),
-                    materialized.skipped.len(),
-                );
+                println!("{}", ui::section("Preview"));
+                println!("{}", rendered.colored);
+                print_diff_stats(rendered.stats);
+                print_materialized_summary(materialized.skipped.len());
             }
         }
         Commands::Apply(cmd) => {
@@ -74,6 +75,9 @@ pub fn run() -> Result<()> {
 #[derive(Debug, Parser)]
 #[command(name = "ai-search", version, about = "AI-based search and replace CLI")]
 struct Cli {
+    #[arg(long, global = true)]
+    no_color: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -225,12 +229,17 @@ struct ApplyCommand {
     json: bool,
 }
 
-fn generate_plan(inputs: &PlanInputs) -> Result<PlanFile> {
+fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
     let root = Path::new(&inputs.path);
     let root_for_plan = root
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&inputs.path));
     let parsed = instruction::parse_instruction(&inputs.instruction);
+
+    if show_progress {
+        println!("{}", ui::section("Planning"));
+        println!("{}", ui::step("Scanning files with ripgrep"));
+    }
 
     let candidates = search::run_rg_search(
         root,
@@ -241,6 +250,16 @@ fn generate_plan(inputs: &PlanInputs) -> Result<PlanFile> {
         inputs.max_matches_per_file,
     )?;
 
+    if show_progress {
+        println!(
+            "{}",
+            ui::step(&format!("Found {} candidate matches", candidates.len()))
+        );
+    }
+
+    if show_progress && !candidates.is_empty() {
+        println!("{}", ui::step("Requesting model decisions from Ollama"));
+    }
     let decisions = run_model_decisions(
         &inputs.model,
         &inputs.instruction,
@@ -249,6 +268,16 @@ fn generate_plan(inputs: &PlanInputs) -> Result<PlanFile> {
     )?;
 
     let built = planner::build_plan(decisions, &candidates, inputs.min_confidence);
+
+    if show_progress {
+        println!(
+            "{}",
+            ui::ok(&format!(
+                "Plan ready: {} edits in {} files",
+                built.stats.edits_total, built.stats.files_touched
+            ))
+        );
+    }
 
     Ok(PlanFile {
         version: 1,
@@ -346,7 +375,7 @@ fn resolve_plan_file_path(root: &Path, file: &str) -> PathBuf {
 }
 
 fn confirm_apply() -> Result<bool> {
-    print!("Apply these changes? [y/N]: ");
+    print!("{} ", ui::warn("Apply these changes? [y/N]:"));
     io::stdout().flush().context("failed to flush prompt")?;
 
     let mut input = String::new();
@@ -388,20 +417,33 @@ fn preview_and_apply_plan(
     });
 
     if materialized.changed_files.is_empty() {
-        println!("No applicable changes found.");
+        println!("{}", ui::warn("No applicable changes found."));
         return Ok(());
     }
 
     let use_git = diff::is_git_repo(&root);
     let rendered = diff::render_diff(&materialized.changed_files, use_git)?;
-    println!("{}", rendered);
+    if !json_output {
+        println!("{}", ui::section("Diff Preview"));
+    }
+    println!(
+        "{}",
+        if json_output {
+            rendered.plain.clone()
+        } else {
+            rendered.colored.clone()
+        }
+    );
+    if !json_output {
+        print_diff_stats(rendered.stats);
+    }
 
     if non_interactive && !yes {
         bail!("--non-interactive requires --yes for apply");
     }
 
     if !yes && !confirm_apply()? {
-        println!("Apply cancelled.");
+        println!("{}", ui::warn("Apply cancelled."));
         return Ok(());
     }
 
@@ -419,14 +461,14 @@ fn preview_and_apply_plan(
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "Applied changes to {} files.",
-            materialized.changed_files.len()
+            "{}",
+            ui::ok(&format!(
+                "Applied changes to {} files.",
+                materialized.changed_files.len()
+            ))
         );
         if !materialized.skipped.is_empty() {
-            println!(
-                "Skipped {} items during materialization.",
-                materialized.skipped.len()
-            );
+            print_materialized_summary(materialized.skipped.len());
         }
     }
 
@@ -444,16 +486,23 @@ fn render_plan_result(plan: &PlanFile, plan_path: &Path, json_output: bool) -> R
         return Ok(());
     }
 
-    println!("Plan saved: {}", plan_path.display());
+    println!("{}", ui::section("Plan Summary"));
+    println!("Plan file: {}", plan_path.display());
     println!("Instruction: {}", plan.instruction);
     println!("Model: {}", plan.model);
-    println!("Candidates: {}", plan.stats.candidates_total);
-    println!("Edits: {}", plan.stats.edits_total);
-    println!("Skipped: {}", plan.stats.skipped_total);
-    println!("Files touched: {}", plan.stats.files_touched);
+    println!(
+        "{}",
+        ui::subtle(&format!(
+            "Candidates: {} | Edits: {} | Skipped: {} | Files touched: {}",
+            plan.stats.candidates_total,
+            plan.stats.edits_total,
+            plan.stats.skipped_total,
+            plan.stats.files_touched
+        ))
+    );
 
     if !plan.skipped.is_empty() {
-        println!("Top skipped reasons:");
+        println!("{}", ui::warn("Top skipped reasons:"));
         for item in plan.skipped.iter().take(5) {
             println!("- [{}] {}", item.file_path, item.reason);
         }
@@ -462,7 +511,19 @@ fn render_plan_result(plan: &PlanFile, plan_path: &Path, json_output: bool) -> R
     Ok(())
 }
 
-fn print_materialized_summary(files_changed: usize, skipped: usize) {
-    println!("Files changed in preview: {files_changed}");
-    println!("Skipped during materialization: {skipped}");
+fn print_diff_stats(stats: diff::DiffStats) {
+    println!(
+        "{}",
+        ui::subtle(&format!(
+            "Files: {} | Hunks: {} | +{} / -{}",
+            stats.files, stats.hunks, stats.additions, stats.deletions
+        ))
+    );
+}
+
+fn print_materialized_summary(skipped: usize) {
+    println!(
+        "{}",
+        ui::subtle(&format!("Skipped during materialization: {skipped}"))
+    );
 }
