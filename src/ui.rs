@@ -1,4 +1,6 @@
+use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static COLOR_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -9,6 +11,58 @@ pub fn set_color_enabled(enabled: bool) {
 
 pub fn color_enabled() -> bool {
     COLOR_ENABLED.load(Ordering::Relaxed)
+}
+
+fn progress_enabled() -> bool {
+    std::io::stdout().is_terminal()
+}
+
+pub fn start_spinner(message: &str) -> Option<ProgressBar> {
+    if !progress_enabled() {
+        return None;
+    }
+
+    let pb = ProgressBar::new_spinner();
+    let style = ProgressStyle::with_template("{spinner:.cyan} {msg}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ");
+    pb.set_style(style);
+    pb.set_message(message.to_string());
+    pb.enable_steady_tick(std::time::Duration::from_millis(90));
+    Some(pb)
+}
+
+pub fn start_progress(total: u64, message: &str) -> Option<ProgressBar> {
+    if !progress_enabled() {
+        return None;
+    }
+
+    let pb = ProgressBar::new(total);
+    let style =
+        ProgressStyle::with_template("{spinner:.cyan} {msg} [{bar:30.cyan/blue}] {pos}/{len}")
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("##-");
+    pb.set_style(style);
+    pb.set_message(message.to_string());
+    Some(pb)
+}
+
+pub fn set_progress_message(pb: &Option<ProgressBar>, message: impl Into<String>) {
+    if let Some(pb) = pb {
+        pb.set_message(message.into());
+    }
+}
+
+pub fn inc_progress(pb: &Option<ProgressBar>, delta: u64) {
+    if let Some(pb) = pb {
+        pb.inc(delta);
+    }
+}
+
+pub fn finish_progress(pb: Option<ProgressBar>, message: impl Into<String>) {
+    if let Some(pb) = pb {
+        pb.finish_with_message(message.into());
+    }
 }
 
 pub fn section(title: &str) -> String {

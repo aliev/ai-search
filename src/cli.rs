@@ -8,7 +8,7 @@ use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -241,6 +241,12 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
         println!("{}", ui::step("Scanning files with ripgrep"));
     }
 
+    let rg_spinner = if show_progress {
+        ui::start_spinner("ripgrep: scanning files")
+    } else {
+        None
+    };
+
     let candidates = search::run_rg_search(
         root,
         &parsed.search_regex,
@@ -249,6 +255,10 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
         inputs.context_lines,
         inputs.max_matches_per_file,
     )?;
+    ui::finish_progress(
+        rg_spinner,
+        format!("ripgrep: found {} candidate matches", candidates.len()),
+    );
 
     if show_progress {
         println!(
@@ -265,6 +275,7 @@ fn generate_plan(inputs: &PlanInputs, show_progress: bool) -> Result<PlanFile> {
         &inputs.instruction,
         parsed.replacement_hint.as_deref(),
         &candidates,
+        show_progress,
     )?;
 
     let built = planner::build_plan(decisions, &candidates, inputs.min_confidence);
@@ -304,28 +315,40 @@ fn run_model_decisions(
     instruction: &str,
     replacement_hint: Option<&str>,
     candidates: &[SearchCandidate],
+    show_progress: bool,
 ) -> Result<Vec<LlmDecision>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
     let client = ollama::build_client()?;
-    let mut grouped: HashMap<&str, Vec<SearchCandidate>> = HashMap::new();
+    let mut grouped: BTreeMap<String, Vec<SearchCandidate>> = BTreeMap::new();
     for c in candidates {
         grouped
-            .entry(c.file_path.as_str())
+            .entry(c.file_path.clone())
             .or_default()
             .push(c.clone());
     }
 
+    let total_files = grouped.len();
+    let pb = if show_progress {
+        ui::start_progress(total_files as u64, "ollama: processing file batches")
+    } else {
+        None
+    };
+
     let mut all = Vec::new();
-    for (file_path, chunk) in grouped {
+    for (idx, (file_path, chunk)) in grouped.into_iter().enumerate() {
+        ui::set_progress_message(
+            &pb,
+            format!("ollama: {} ({}/{})", file_path, idx + 1, total_files),
+        );
         let mut batch_decisions = ollama::decide_batch(
             &client,
             model,
             instruction,
             replacement_hint,
-            file_path,
+            &file_path,
             &chunk,
         )
         .with_context(|| {
@@ -335,7 +358,13 @@ fn run_model_decisions(
             )
         })?;
         all.append(&mut batch_decisions);
+        ui::inc_progress(&pb, 1);
     }
+
+    ui::finish_progress(
+        pb,
+        format!("ollama: completed {} file batches", total_files),
+    );
 
     Ok(all)
 }
